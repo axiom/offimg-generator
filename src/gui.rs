@@ -123,7 +123,20 @@ impl Default for Editor {
 }
 
 fn preview(mono: &MonoImage) -> ColorImage {
-    ColorImage::from_gray([WIDTH as usize, HEIGHT as usize], mono.pixels().as_raw())
+    let background = egui::Color32::from_rgb(0xd7, 0xd1, 0xca);
+    ColorImage::new(
+        [WIDTH as usize, HEIGHT as usize],
+        mono.pixels()
+            .pixels()
+            .map(|pixel| {
+                if pixel[0] == 0 {
+                    egui::Color32::BLACK
+                } else {
+                    background
+                }
+            })
+            .collect(),
+    )
 }
 
 fn run_task<T: Send + 'static>(
@@ -1251,7 +1264,12 @@ mod tests {
         let decoded = image::open(&output).unwrap().into_luma8();
         assert_eq!(&decoded, pixels.pixels());
         for (pixel, color) in decoded.pixels().zip(preview(&pixels).pixels) {
-            assert_eq!(color.to_array(), [pixel[0], pixel[0], pixel[0], 255]);
+            let expected = if pixel[0] == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [0xd7, 0xd1, 0xca, 255]
+            };
+            assert_eq!(color.to_array(), expected);
         }
     }
 
@@ -1468,7 +1486,12 @@ mod tests {
         assert_eq!(&decoded, loaded.mono.pixels());
         let texture = preview(&loaded.mono);
         for (pixel, color) in decoded.pixels().zip(texture.pixels) {
-            assert_eq!(color.to_array(), [pixel[0], pixel[0], pixel[0], 255]);
+            let expected = if pixel[0] == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [0xd7, 0xd1, 0xca, 255]
+            };
+            assert_eq!(color.to_array(), expected);
         }
         let old_mono = loaded.mono.clone();
         load(&mut editor, &directory.path().join("missing"), &ctx);
@@ -1562,7 +1585,12 @@ mod tests {
                 let decoded = image::open(&output).unwrap().into_luma8();
                 assert_eq!(&decoded, expected.pixels());
                 for (pixel, color) in decoded.pixels().zip(preview(&loaded.mono).pixels) {
-                    assert_eq!(color.to_array(), [pixel[0], pixel[0], pixel[0], 255]);
+                    let expected_color = if pixel[0] == 0 {
+                        [0, 0, 0, 255]
+                    } else {
+                        [0xd7, 0xd1, 0xca, 255]
+                    };
+                    assert_eq!(color.to_array(), expected_color);
                 }
             }
         }
