@@ -18,8 +18,8 @@ use crate::{
     dither::Algorithm,
     mono::MonoImage,
     pipeline::{
-        BRIGHTNESS_RANGE, CONTRAST_RANGE, CROP_ZOOM_RANGE, Crop, Framing, GAMMA_RANGE, Settings,
-        Source,
+        BRIGHTNESS_RANGE, CONTRAST_RANGE, CROP_ZOOM_RANGE, Crop, CropBounds, Framing, GAMMA_RANGE,
+        Settings, Source, auto_tone,
     },
 };
 
@@ -362,6 +362,54 @@ impl Editor {
         self.crop = Crop::default();
     }
 
+    fn reset_tone(&mut self) {
+        let defaults = Settings::default();
+        self.settings.brightness = defaults.brightness;
+        self.settings.contrast = defaults.contrast;
+        self.settings.gamma = defaults.gamma;
+    }
+
+    fn apply_auto_tone(&mut self) -> Result<()> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or("open an image before using auto tone")?;
+        if self.pending.is_some() || self.crop_updating() {
+            return Err("wait for the selected frame to finish preparing".into());
+        }
+        let (gray, content) = match self.settings.framing {
+            Framing::Fit => (
+                &loaded.prepared.fit,
+                loaded.prepared.source.fit_content_bounds(),
+            ),
+            Framing::Crop => (
+                &loaded.prepared.crop,
+                CropBounds {
+                    x: 0,
+                    y: 0,
+                    width: WIDTH,
+                    height: HEIGHT,
+                },
+            ),
+        };
+        let tone = auto_tone(
+            gray,
+            content,
+            self.settings.sharpen,
+            [
+                self.settings.brightness,
+                self.settings.contrast,
+                self.settings.gamma,
+            ],
+        )?;
+        [
+            self.settings.brightness,
+            self.settings.contrast,
+            self.settings.gamma,
+        ] = tone;
+        Ok(())
+    }
+
     fn crop_updating(&self) -> bool {
         self.settings.framing == Framing::Crop
             && self
@@ -580,7 +628,7 @@ impl Editor {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    fn controls(&mut self, ui: &mut egui::Ui) -> egui::Response {
         ui.heading("Framing");
         ui.radio_value(
             &mut self.settings.framing,
@@ -646,6 +694,26 @@ impl Editor {
         ui.checkbox(&mut self.settings.invert, "Invert black / white");
         ui.add_space(8.0);
         ui.separator();
+        let auto_tone_button = ui
+            .add_enabled_ui(
+                self.loaded.is_some() && self.pending.is_none() && !self.crop_updating(),
+                |ui| ui.add_sized([ui.available_width(), 30.0], egui::Button::new("Auto tone")),
+            )
+            .inner;
+        if auto_tone_button.clicked()
+            && let Err(error) = self.apply_auto_tone()
+        {
+            self.error = Some(error.to_string());
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new("Reset tone"),
+            )
+            .clicked()
+        {
+            self.reset_tone();
+        }
         if ui
             .add_sized(
                 [ui.available_width(), 30.0],
@@ -655,6 +723,7 @@ impl Editor {
         {
             self.reset();
         }
+        auto_tone_button
     }
 
     fn zoom_control(&mut self, ui: &mut egui::Ui) {
@@ -895,6 +964,144 @@ mod tests {
         pending.receiver = receiver;
         editor.poll_load(ctx);
         assert!(editor.pending.is_none());
+    }
+
+    #[test]
+    fn auto_tone_updates_only_tone_sliders_and_refreshes_preview() {
+        fn controls_frame(
+            editor: &mut Editor,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> egui::Rect {
+            let mut button = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 1800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        button = Some(editor.controls(ui).rect);
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+            button.unwrap()
+        }
+
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("low-contrast.png");
+        RgbImage::from_fn(WIDTH, HEIGHT, |x, _| {
+            let value = 90 + (x * 70 / (WIDTH - 1)) as u8;
+            image::Rgb([value; 3])
+        })
+        .save(&input)
+        .unwrap();
+        let mut editor = Editor::default();
+        load(&mut editor, &input, &ctx);
+        editor.settings.algorithm = Algorithm::Threshold;
+        editor.settings.threshold = 100;
+        editor.settings.sharpen = true;
+        editor.settings.serpentine = true;
+        editor.settings.invert = true;
+        let previous = editor.settings.clone();
+        let button = controls_frame(&mut editor, &ctx, vec![]);
+        let pointer = button.center();
+        controls_frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        controls_frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_ne!(
+            [
+                editor.settings.brightness,
+                editor.settings.contrast,
+                editor.settings.gamma
+            ],
+            [previous.brightness, previous.contrast, previous.gamma]
+        );
+        editor.refresh(&previous).unwrap();
+        let loaded = editor.loaded.as_ref().unwrap();
+        assert_eq!(
+            loaded.mono,
+            editor
+                .settings
+                .render(loaded.prepared.gray(editor.settings.framing))
+                .unwrap()
+        );
+        assert_eq!(editor.settings.algorithm, previous.algorithm);
+        assert_eq!(editor.settings.threshold, previous.threshold);
+        assert_eq!(editor.settings.sharpen, previous.sharpen);
+        assert_eq!(editor.settings.serpentine, previous.serpentine);
+        assert_eq!(editor.settings.invert, previous.invert);
+
+        let auto_settings = editor.settings.clone();
+        editor.reset_tone();
+        assert_eq!(
+            [
+                editor.settings.brightness,
+                editor.settings.contrast,
+                editor.settings.gamma
+            ],
+            [
+                Settings::default().brightness,
+                Settings::default().contrast,
+                Settings::default().gamma
+            ]
+        );
+        assert_eq!(editor.settings.algorithm, auto_settings.algorithm);
+        assert_eq!(editor.settings.threshold, auto_settings.threshold);
+        assert_eq!(editor.settings.sharpen, auto_settings.sharpen);
+        assert_eq!(editor.settings.serpentine, auto_settings.serpentine);
+        assert_eq!(editor.settings.invert, auto_settings.invert);
+        editor.refresh(&auto_settings).unwrap();
+        let loaded = editor.loaded.as_ref().unwrap();
+        assert_eq!(
+            loaded.mono,
+            editor
+                .settings
+                .render(loaded.prepared.gray(editor.settings.framing))
+                .unwrap()
+        );
+
+        let before_reset = editor.settings.clone();
+        editor.reset();
+        editor.refresh(&before_reset).unwrap();
+        assert_eq!(editor.settings, Settings::default());
+        assert_eq!(
+            editor.loaded.as_ref().unwrap().mono,
+            editor
+                .loaded
+                .as_ref()
+                .unwrap()
+                .prepared
+                .source
+                .convert(&Settings::default())
+                .unwrap()
+        );
     }
 
     fn finish_crop(editor: &mut Editor, ctx: &egui::Context) {
